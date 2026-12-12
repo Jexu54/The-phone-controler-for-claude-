@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_description">Lets your own Phone Control server read the screen, tap, swipe, type and open apps. It only acts while you have pressed START.</string>
+</resources>
