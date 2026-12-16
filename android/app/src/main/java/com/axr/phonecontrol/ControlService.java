@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Base64;
 import android.view.Display;
 import android.view.Gravity;
@@ -34,6 +35,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +47,19 @@ public class ControlService extends AccessibilityService {
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile Thread worker;
     private Button stopButton;
+    private PowerManager.WakeLock keepAlive;
+
+    // Recent actions, shown in the app so you can see what Claude did.
+    private static final ArrayDeque<String> LOG = new ArrayDeque<>();
+
+    static synchronized void log(String line) {
+        LOG.addFirst(java.text.DateFormat.getTimeInstance().format(new java.util.Date()) + "  " + line);
+        while (LOG.size() > 40) LOG.removeLast();
+    }
+
+    static synchronized String logText() {
+        return LOG.isEmpty() ? "No actions yet." : String.join("\n", LOG);
+    }
 
     @Override
     protected void onServiceConnected() {
@@ -73,6 +88,10 @@ public class ControlService extends AccessibilityService {
     void start() {
         stop();
         showStopButton();
+        // Keeps the CPU awake so the connection survives the screen turning off.
+        keepAlive = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phonecontrol:poll");
+        keepAlive.acquire();
+        log("Remote control ON");
         worker = new Thread(this::pollLoop);
         worker.start();
     }
@@ -82,6 +101,8 @@ public class ControlService extends AccessibilityService {
         Thread old = worker;
         worker = null;
         if (old != null) old.interrupt();
+        if (keepAlive != null && keepAlive.isHeld()) keepAlive.release();
+        keepAlive = null;
         if (stopButton != null) {
             getSystemService(WindowManager.class).removeView(stopButton);
             stopButton = null;
@@ -94,7 +115,8 @@ public class ControlService extends AccessibilityService {
         stopButton.setTextColor(Color.WHITE);
         stopButton.setBackgroundColor(Color.RED);
         stopButton.setOnClickListener(v -> {
-            prefs().edit().putBoolean("on", false).apply();
+            prefs().edit().putBoolean("on", false).putLong("until", 0).apply();
+            log("STOP pressed");
             stop();
         });
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
@@ -115,6 +137,13 @@ public class ControlService extends AccessibilityService {
         String base = prefs().getString("url", "");
         String token = prefs().getString("token", "");
         while (active()) {
+            long until = prefs().getLong("until", 0);
+            if (until > 0 && System.currentTimeMillis() > until) {
+                prefs().edit().putBoolean("on", false).putLong("until", 0).apply();
+                log("Timer ended, remote control OFF");
+                main.post(this::stop);
+                return;
+            }
             try {
                 String body = http(base + "/phone/poll", token, null);
                 if (body.isEmpty() || !active()) continue;
@@ -169,11 +198,16 @@ public class ControlService extends AccessibilityService {
     // ---- actions ----
 
     private JSONObject run(String action, JSONObject args) throws Exception {
+        log(action + (action.equals("type_text") ? "" : " " + args));
         // These are safe even while a blocked app is open, so Claude can leave it.
         switch (action) {
             case "press": return press(args.getString("button"));
             case "list_apps": return listApps();
             case "open_app": return openApp(args.getString("app"));
+            case "wake_screen": return wakeScreen();
+            case "wait":
+                Thread.sleep(Math.max(0, Math.min(args.optInt("ms", 1000), 10000)));
+                return text("done");
         }
         String blocked = blockedOnScreen();
         if (blocked != null) {
@@ -185,12 +219,16 @@ public class ControlService extends AccessibilityService {
             case "read_screen": return readScreen();
             case "tap": {
                 int ms = args.optBoolean("long_press") ? 800 : 60;
-                return gesture(args.getInt("x"), args.getInt("y"), args.getInt("x"), args.getInt("y"), ms);
+                return gesture(args.getInt("x"), args.getInt("y"), args.getInt("x"), args.getInt("y"), ms, false);
             }
             case "swipe":
                 return gesture(args.getInt("x1"), args.getInt("y1"), args.getInt("x2"), args.getInt("y2"),
-                        Math.max(50, Math.min(args.optInt("duration_ms", 300), 5000)));
+                        Math.max(50, Math.min(args.optInt("duration_ms", 300), 5000)),
+                        args.optInt("fingers", 1) == 2);
             case "type_text": return typeText(args.getString("text"));
+            case "tap_text": return tapText(args.getString("text"));
+            case "scroll": return scroll(args.getString("direction"));
+            case "press_enter": return pressEnter();
             default: return error("Unknown action. Update the app.");
         }
     }
@@ -301,13 +339,12 @@ public class ControlService extends AccessibilityService {
         for (int i = 0; i < node.getChildCount(); i++) describe(node.getChild(i), out, scale);
     }
 
-    private JSONObject gesture(int x1, int y1, int x2, int y2, int ms) throws Exception {
+    private JSONObject gesture(int x1, int y1, int x2, int y2, int ms, boolean twoFingers) throws Exception {
         float s = scale();
-        Path path = new Path();
-        path.moveTo(x1 / s, y1 / s);
-        if (x1 != x2 || y1 != y2) path.lineTo(x2 / s, y2 / s);
-        GestureDescription gesture = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(path, 0, ms)).build();
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(stroke(x1 / s, y1 / s, x2 / s, y2 / s, ms));
+        if (twoFingers) builder.addStroke(stroke(x1 / s + 80, y1 / s, x2 / s + 80, y2 / s, ms));
+        GestureDescription gesture = builder.build();
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         boolean sent = dispatchGesture(gesture, new GestureResultCallback() {
             @Override
@@ -321,6 +358,60 @@ public class ControlService extends AccessibilityService {
             }
         }, main);
         return sent && done.get(10, TimeUnit.SECONDS) ? text("done") : error("Gesture failed.");
+    }
+
+    private static GestureDescription.StrokeDescription stroke(float x1, float y1, float x2, float y2, int ms) {
+        Path path = new Path();
+        path.moveTo(x1, y1);
+        if (x1 != x2 || y1 != y2) path.lineTo(x2, y2);
+        return new GestureDescription.StrokeDescription(path, 0, ms);
+    }
+
+    private JSONObject wakeScreen() throws Exception {
+        @SuppressWarnings("deprecation")
+        PowerManager.WakeLock wake = getSystemService(PowerManager.class).newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "phonecontrol:wake");
+        wake.acquire(3000);
+        return text("screen on");
+    }
+
+    private JSONObject tapText(String wanted) throws Exception {
+        for (AccessibilityWindowInfo window : getWindows()) {
+            AccessibilityNodeInfo root = window.getRoot();
+            if (root == null) continue;
+            List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(wanted);
+            for (AccessibilityNodeInfo node : found) {
+                if (!node.isVisibleToUser()) continue;
+                for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+                    if (n.isClickable() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return text("tapped");
+                }
+                Rect r = new Rect();
+                node.getBoundsInScreen(r);
+                float s = scale();
+                return gesture(Math.round(r.centerX() * s), Math.round(r.centerY() * s),
+                        Math.round(r.centerX() * s), Math.round(r.centerY() * s), 60, false);
+            }
+        }
+        return error("No visible element with text \"" + wanted + "\". Use read_screen.");
+    }
+
+    private JSONObject scroll(String direction) throws Exception {
+        Point size = screenSize();
+        float s = scale();
+        int x = Math.round(size.x * s / 2), top = Math.round(size.y * s * 0.3f), bottom = Math.round(size.y * s * 0.7f);
+        switch (direction) {
+            case "down": return gesture(x, bottom, x, top, 400, false);   // finger moves up, content moves up
+            case "up": return gesture(x, top, x, bottom, 400, false);
+            default: return error("direction must be up or down");
+        }
+    }
+
+    private JSONObject pressEnter() throws Exception {
+        AccessibilityNodeInfo input = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (input == null) return error("No input box is focused.");
+        if (Build.VERSION.SDK_INT < 30) return error("Enter key needs Android 11+.");
+        return input.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())
+                ? text("done") : error("Enter not accepted.");
     }
 
     private JSONObject typeText(String value) throws Exception {
@@ -352,9 +443,11 @@ public class ControlService extends AccessibilityService {
 
     private JSONObject listApps() throws Exception {
         StringBuilder out = new StringBuilder();
+        PackageManager pm = getPackageManager();
         for (ResolveInfo app : launchable()) {
             String name = app.activityInfo.packageName;
-            if (!Blocklist.blocks(name, label(name))) out.append(label(name)).append(" = ").append(name).append('\n');
+            String label = String.valueOf(app.loadLabel(pm));
+            if (!Blocklist.blocks(name, label)) out.append(label).append(" = ").append(name).append('\n');
         }
         return text(out.toString());
     }
